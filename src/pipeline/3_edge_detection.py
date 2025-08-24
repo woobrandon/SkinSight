@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 # === Parameters ===
 DB_PATH = "./data/processed/skinsight.db"
 
-
-# === Connect to DB and Load Label Encoders ===
+# === Connect to DB and Load Images ===
 conn = sqlite3.connect(DB_PATH)
+cursor = conn.cursor()
+
+cursor.execute(f"""
+SELECT img_path
+FROM images
+""")
+

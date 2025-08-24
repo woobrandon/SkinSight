@@ -1,4 +1,5 @@
 import pandas as pd
+import numpy as np
 import sqlite3
 import os
 import logging
@@ -47,14 +48,24 @@ print(dx_type_classes)
 
 # === Build One-Hot Encoding ===
 logging.info('Bulding global one-hot encoder...')
-localization_classes = []
+
 cursor.execute("SELECT DISTINCT localization FROM images")
 localization_classes = [row[0] for row in cursor.fetchall()]
 
-ohe = OneHotEncoder(categories = [localization_classes], sparse_output = False)
-ohe.fit([[loc] for loc in localization_classes])
+loc_ohe = OneHotEncoder(categories=[localization_classes], sparse_output=False, dtype=np.float32)
+loc_ohe.fit(pd.DataFrame(localization_classes, columns=["localization"]))
 
-ohe_path = os.path.join(encoder_output_base, f'global_{encoding_column}_onehot_encoder.pkl')
-joblib.dump(ohe, ohe_path)
-print(f"Saved one-hot encoder for localization at {ohe_path}")
+loc_ohe_path = os.path.join(encoder_output_base, "global_localization_onehot_encoder.pkl")
+joblib.dump(loc_ohe, loc_ohe_path)
+print(f"Saved one-hot encoder for localization at {loc_ohe_path}")
+
+cursor.execute("SELECT DISTINCT sex FROM images")
+sex_classes = [row[0] for row in cursor.fetchall()]
+
+sex_ohe = OneHotEncoder(categories=[sex_classes], sparse_output=False, dtype=np.float32)
+sex_ohe.fit(pd.DataFrame(sex_classes, columns=["sex"]))
+
+sex_ohe_path = os.path.join(encoder_output_base, "global_sex_onehot_encoder.pkl")
+joblib.dump(sex_ohe, sex_ohe_path)
+print(f"Saved one-hot encoder for sex at {sex_ohe_path}")
 

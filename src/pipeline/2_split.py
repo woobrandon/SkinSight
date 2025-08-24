@@ -3,6 +3,7 @@ import pandas as pd
 import sqlite3
 import logging
 from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
 
 print("Running split script!")
 
@@ -16,12 +17,13 @@ cursor = conn.cursor()
 
 # === Create Train and Test Tables ===
 logging.info("Creating train and test tables")
+cursor.execute(f"""DROP TABLE IF EXISTS train_images""")
 cursor.execute(f"""
 CREATE TABLE IF NOT EXISTS train_images (
     img_id VARCHAR(15) PRIMARY KEY,
     lesion_id VARCHAR(15),
-    age INT,
-    sex BOOLEAN,
+    age FLOAT,
+    sex VARCHAR(10),
     localization VARCHAR(10),
     dx VARCHAR(10),
     dx_type VARCHAR(10),
@@ -29,12 +31,13 @@ CREATE TABLE IF NOT EXISTS train_images (
 )
 """)
 
+cursor.execute(f"""DROP TABLE IF EXISTS test_images""")
 cursor.execute(f"""
 CREATE TABLE IF NOT EXISTS test_images (
     img_id VARCHAR(15) PRIMARY KEY,
     lesion_id VARCHAR(15),
-    age INT,
-    sex BOOLEAN,
+    age FLOAT,
+    sex VARCHAR(10),
     localization VARCHAR(10),
     dx VARCHAR(10),
     dx_type VARCHAR(10),
@@ -52,6 +55,13 @@ train_lesions, test_lesions = train_test_split(
 
 train_df = df[df["lesion_id"].isin(train_lesions)]
 test_df = df[df["lesion_id"].isin(test_lesions)]
+
+# === Apply StandardScaler on numerical features ===
+scaler = StandardScaler()
+
+# Fit only on train, then transform both
+train_df["age"] = scaler.fit_transform(train_df[["age"]])
+test_df["age"] = scaler.transform(test_df[["age"]])
 
 train_df.to_sql("train_images", conn, if_exists = "replace", index = False)
 test_df.to_sql("test_images", conn, if_exists = "replace", index = False)
