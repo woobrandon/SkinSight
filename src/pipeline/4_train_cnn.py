@@ -1,7 +1,6 @@
 import pandas as pd
 import numpy as np
 import os
-import re
 import logging
 import sqlite3
 import time
@@ -12,10 +11,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+from torchvision import transforms
 from PIL import Image
 from tqdm import tqdm
 from sklearn.model_selection import GroupKFold
-from sklearn.preprocessing import LabelEncoder, StandardScaler
+from sklearn.preprocessing import LabelEncoder
 
 print("Running CNN training script!")
 # === Configure Logging ===
@@ -40,7 +40,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 RESUME_TRAINING = False # set to False if want a fresh run
 BINARY_CLASSIFICATION = True
-malignant_boost = 3.0 # Penalty to false negative
+malignant_boost = 2.8 # Penalty to false negative
 
 malignant_classes = ['mel', 'akiec', 'bcc']
 benign_classes = ['nv', 'bkl', 'df', 'vasc']
@@ -104,8 +104,11 @@ class SkinDataset(Dataset):
     
     def __getitem__(self, index):
         row = self.df.iloc[index]
-        img = Image.open(row['img_path']).convert("RGB").resize(IMG_SIZE)
-        img = torch.tensor(np.array(img), dtype = torch.float32).permute(2,0,1)/255.0
+        transform = transforms.Compose([
+                transforms.Resize(IMG_SIZE),
+                transforms.ToTensor(),
+            ])
+        img = transform(Image.open(row['img_path']).convert("RGB"))
 
         if BINARY_CLASSIFICATION:
             dx_label = torch.tensor(int(row['dx']), dtype=torch.long)
@@ -179,31 +182,23 @@ groups = train_df["lesion_id"].values
 gkf = GroupKFold(n_splits = NUM_FOLDS)
 
 # === Adjust Class Weights ===
+class_counts = train_df['dx'].value_counts().to_dict()
+total_samples = len(train_df)
+
 if BINARY_CLASSIFICATION:
-    class_counts = train_df['dx'].value_counts().to_dict()
-    num_classes_dx = 2
-    class_weights = torch.ones(num_classes_dx)
-
-    total_samples = len(train_df.index)
-
-    malignant_count = class_counts.get(1, 1)
-    benign_count = class_counts.get(0, 1)
-
-    class_weights[1] = (total_samples / (2 * malignant_count)) * malignant_boost
-    class_weights[0] = (total_samples / (2 * benign_count))
+    weights = {}
+    for cls, count in class_counts.items():
+        w = total_samples / (2 * count)  # basic weight
+        if cls == 1:  # malignant
+            w *= malignant_boost
+        weights[cls] = w
+    class_weights = torch.tensor([weights[0], weights[1]], dtype=torch.float32).to(DEVICE)
 else:
-    class_counts = train_df['dx'].value_counts().to_dict()
-
-    num_classes_dx = len(dx_encoder.classes_)
-    class_weights = torch.ones(num_classes_dx)
-
-    total_samples = len(train_df.index)
+    # multi-class
+    weights = pd.Series(1.0, index=dx_encoder.classes_)
     for cls in malignant_classes:
-        count = train_df['dx'].value_counts()[cls]
-        index = np.where(dx_encoder.classes_ == cls)[0][0]
-        class_weights[index] = (total_samples / (len(malignant_classes) * count)) * malignant_boost
-
-class_weights = class_weights.to(DEVICE)
+        weights[cls] = (total_samples / (len(malignant_classes) * class_counts[cls])) * malignant_boost
+    class_weights = torch.tensor(weights.values, dtype=torch.float32).to(DEVICE)
 
 # === Run Parameters ===
 start_fold, start_epoch = 0, 0
@@ -242,7 +237,7 @@ for fold_index, (train_index, val_index) in enumerate(tqdm(gkf.split(train_df, g
     criterion_dx = nn.CrossEntropyLoss(weight=class_weights)
     criterion_dx_type = nn.CrossEntropyLoss()
 
-    patience_counter = 0
+    patience_counter, best_val_fold_loss, best_fnr_fold = 0, float("inf"), float("inf")
 
     malignant_ids = torch.tensor([1], device=DEVICE) if BINARY_CLASSIFICATION else torch.tensor(dx_encoder.transform(malignant_classes), device=DEVICE)
     
@@ -311,19 +306,17 @@ for fold_index, (train_index, val_index) in enumerate(tqdm(gkf.split(train_df, g
                     correct_dx += dx_preds.eq(dx_labels).sum().item()
                     correct_dx_type += dx_type_preds.eq(dx_type_labels).sum().item()
 
-                    is_malignant = (dx_labels.unsqueeze(1) == malignant_ids).any(dim=1)
-                    pred_malignant = (dx_preds.unsqueeze(1) == malignant_ids).any(dim=1)
-
-                    is_benign = ~is_malignant
+                    is_malignant = torch.isin(dx_labels, malignant_ids)
+                    pred_malignant = torch.isin(dx_preds, malignant_ids)
 
                     # Count
-                    total_malignant += is_malignant.sum().item()
-                    tp += (is_malignant & pred_malignant).sum().item()
-                    fn += (is_malignant & ~pred_malignant).sum().item()
+                    tp += ((is_malignant) & (pred_malignant)).sum().item()
+                    fn += ((is_malignant) & (~pred_malignant)).sum().item()
+                    fp += ((~is_malignant) & (pred_malignant)).sum().item()
+                    tn += ((~is_malignant) & (~pred_malignant)).sum().item()
 
-                    total_benign += is_benign.sum().item()
-                    fp += (pred_malignant & is_benign).sum().item()
-                    tn += (is_benign & ~pred_malignant).sum().item()
+                    total_malignant += is_malignant.sum().item()
+                    total_benign += (~is_malignant).sum().item()
 
                 avg_val_loss = val_loss / len(val_loader)
                 dx_acc = 100.0 * correct_dx / total
@@ -350,25 +343,30 @@ for fold_index, (train_index, val_index) in enumerate(tqdm(gkf.split(train_df, g
                 }
 
                 torch.save(checkpoint, last_path)
-
-                if fnr < best_fnr:
-                    best_fnr = fnr
-                    best_path_fnr = os.path.join(fold_checkpoint_dir, "best_fnr.pt")
-                    torch.save(checkpoint, best_path_fnr)
-                    mlflow.log_artifact(best_path_fnr)
-
-                if avg_val_loss < best_val_loss:
-                    best_val_loss = avg_val_loss
-                    best_path = os.path.join(fold_checkpoint_dir, "best_val_loss.pt")
-                    torch.save(checkpoint, best_path)
-                    mlflow.log_artifact(best_path)
+                
+                best_fnr_fold = min(best_fnr_fold, fnr)
+                if avg_val_loss < best_val_fold_loss:
+                    best_val_fold_loss = avg_val_loss
                     patience_counter = 0  # reset patience
                 else:
                     patience_counter += 1
+                print(f"Patient counter: {patience_counter}")
 
                 if EARLY_STOPPING and patience_counter >= PATIENCE:
                     logging.info(f"⏹️ Early stopping triggered at epoch {epoch+1}")
                     break
+            
+            if best_fnr_fold < best_fnr:
+                best_fnr = fnr
+                best_path_fnr = os.path.join(fold_checkpoint_dir, "best_fnr.pt")
+                torch.save(checkpoint, best_path_fnr)
+                mlflow.log_artifact(best_path_fnr)
+
+            if best_val_fold_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                best_path = os.path.join(fold_checkpoint_dir, "best_val_loss.pt")
+                torch.save(checkpoint, best_path)
+                mlflow.log_artifact(best_path)
 
 # === Saving Best Model ===
 logging.info("\n🔍 Selecting best global model across folds...")
