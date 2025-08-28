@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS train_images (
     localization VARCHAR(10),
     dx VARCHAR(10),
     dx_type VARCHAR(10),
-    img_path VARCHAR(255) NOT NULL
+    img_filename VARCHAR(255) NOT NULL
 )
 """)
 
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS test_images (
     localization VARCHAR(10),
     dx VARCHAR(10),
     dx_type VARCHAR(10),
-    img_path VARCHAR(255) NOT NULL
+    img_filename VARCHAR(255) NOT NULL
 )
 """)
 

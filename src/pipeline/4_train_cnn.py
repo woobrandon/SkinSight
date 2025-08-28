@@ -26,14 +26,16 @@ logger = logging.getLogger(__name__)
 DB_PATH = "./data/processed/skinsight.db"
 ENCODER_DIR = "./src/encoder"
 MODEL_OUTPUT_PATH = "./model"
+PROCESSED_IMAGE_BASE = "./data/processed/HAM10000_images"
 EXPERIMENT_PATH = "./experiments"
 EXPERIMENT_NAME = "SkinSightCNN-CPU"
-IMG_SIZE = (224, 224)
+IMG_SIZE = (300, 300)
 BATCH_SIZE = 32
 NUM_EPOCHS = 50
-LEARNING_RATE = 1e-4
+LEARNING_RATE = 5e-5
 EARLY_STOPPING = True
 PATIENCE = 5
+FIXED_THRESHOLD = 0.5
 DATETIME = time.strftime('%Y%m%d-%H%M%S')
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -111,7 +113,7 @@ class SkinDataset(Dataset):
                 transforms.Resize(IMG_SIZE),
                 transforms.ToTensor(),
             ])
-        img = transform(Image.open(row['img_path']).convert("RGB"))
+        img = transform(Image.open(os.path.join(PROCESSED_IMAGE_BASE, row['img_filename'])).convert("RGB"))
 
         if BINARY_CLASSIFICATION:
             dx_label = torch.tensor(int(row['dx']), dtype=torch.long)
@@ -124,14 +126,22 @@ class SkinDataset(Dataset):
 
 # === CNN ===
 class CNN(nn.Module):
-    def __init__(self, num_classes_dx, num_features = None):
+    def __init__(self, num_classes_dx, num_features = None, img_size = (224, 224)):
         super(CNN, self).__init__()
         self.conv1 = nn.Conv2d(3, 32, 3, padding = 1)
+        self.bn1 = nn.BatchNorm2d(32)
         self.conv2 = nn.Conv2d(32, 64, 3, padding = 1)
         self.conv3 = nn.Conv2d(64, 128, 3, padding = 1)
         self.pool = nn.MaxPool2d(2, 2)
+        with torch.no_grad():
+            dummy = torch.zeros(1, 3, *img_size)
+            out = self.pool(F.relu(self.conv1(dummy)))
+            out = self.pool(F.relu(self.conv2(out)))
+            out = self.pool(F.relu(self.conv3(out)))
+            flatten_dim = out.view(1, -1).shape[1]
+
+        self.fc1 = nn.Linear(flatten_dim, 256)
         self.dropout = nn.Dropout(0.3)
-        self.fc1 = nn.Linear(128 * 28 * 28, 256)
 
         self.num_features = num_features
         if num_features > 0:
@@ -227,6 +237,8 @@ if not latest_run_dir or not RESUME_TRAINING:
 # === CNN Training and Evaluation ===
 logging.info("Beginning Training CNN")
 
+patience_counter = 0
+
 train_dataset = SkinDataset(train_df, dx_encoder, dx_type_encoder, loc_encoder, sex_encoder, feature_cols)
 train_loader = DataLoader(train_dataset, batch_size = BATCH_SIZE, shuffle = True)
 
@@ -234,7 +246,7 @@ val_dataset = SkinDataset(val_df, dx_encoder, dx_type_encoder, loc_encoder, sex_
 val_loader = DataLoader(val_dataset, batch_size = BATCH_SIZE, shuffle = False)
 
 num_features = len(train_dataset.final_feature_cols)
-model = CNN(num_classes_dx=num_classes_dx, num_features=num_features).to(DEVICE)
+model = CNN(num_classes_dx = num_classes_dx, num_features = num_features, img_size = IMG_SIZE).to(DEVICE)
 optimizer = torch.optim.Adam(model.parameters(), lr = LEARNING_RATE)
 criterion_dx = nn.CrossEntropyLoss(weight=class_weights)
 
@@ -277,19 +289,26 @@ with mlflow.start_run(run_name=f"{DATETIME}_run", nested=False) as run:
         fn, tp, fp, tn, total_malignant, total_benign = 0, 0, 0, 0, 0, 0
 
         with torch.no_grad():
+            all_probs = []
+            all_labels = []
             for images, features, dx_labels in val_loader:
                 images, features, dx_labels = images.to(DEVICE), features.to(DEVICE), dx_labels.to(DEVICE)
                 dx_out = model(images, features)
                 loss = criterion_dx(dx_out, dx_labels)
                 val_loss += loss.item()
 
+                probs = F.softmax(dx_out, dim=1)[:, 1]
+                preds = (probs > FIXED_THRESHOLD).long()
+
+                all_probs.append(probs.cpu())
+                all_labels.append(dx_labels.cpu())
+
                 # Accuracy tracking
-                _, dx_preds = dx_out.max(1)
                 total += dx_labels.size(0)
-                correct_dx += dx_preds.eq(dx_labels).sum().item()
+                correct_dx += preds.eq(dx_labels).sum().item()
 
                 is_malignant = torch.isin(dx_labels, malignant_ids)
-                pred_malignant = torch.isin(dx_preds, malignant_ids)
+                pred_malignant = preds == 1
 
                 # Count
                 tp += ((is_malignant) & (pred_malignant)).sum().item()
@@ -325,15 +344,21 @@ with mlflow.start_run(run_name=f"{DATETIME}_run", nested=False) as run:
 
             os.makedirs(MODEL_OUTPUT_PATH, exist_ok=True)
 
-            if avg_val_loss < best_val_loss:
-                best_val_loss = avg_val_loss
-                best_val_path = os.path.join(MODEL_OUTPUT_PATH, f"best_val_loss_{DATETIME}.pt")
-                torch.save(checkpoint, best_val_path)
-
             if fnr < best_fnr:
                 best_fnr = fnr
                 best_fnr_path = os.path.join(MODEL_OUTPUT_PATH, f"best_fnr_{DATETIME}.pt")
                 torch.save(checkpoint, best_fnr_path)
+
+            if avg_val_loss < best_val_loss:
+                best_val_loss = avg_val_loss
+                best_val_path = os.path.join(MODEL_OUTPUT_PATH, f"best_val_loss_{DATETIME}.pt")
+                torch.save(checkpoint, best_val_path)
+                patience_counter = 0
+            elif EARLY_STOPPING:
+                patience_counter += 1
+                if patience_counter >= PATIENCE:
+                    logging.info("⏹️ Early stopping triggered! Stopping training.")
+                    break
 
 # === Saving Best Model ===
 logging.info("\n🔍 Selecting best model...")

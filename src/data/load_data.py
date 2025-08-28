@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS images (
     localization VARCHAR(10),
     dx INT,
     dx_type VARCHAR(10),
-    img_path VARCHAR(255) NOT NULL
+    img_filename VARCHAR(255) NOT NULL
 )
 """)
 conn.commit()
@@ -36,15 +36,14 @@ conn.commit()
 image_folder = "./data/raw/HAM10000_images"
 data = []
 
-for file in tqdm(os.listdir(image_folder), total = len(os.listdir(image_folder))):
-    if file.endswith((".jpg", ".png")):
-        img_path = os.path.join(image_folder, file)
-        img_id = file.split('.')[0]
+for img_filename in tqdm(os.listdir(image_folder), total = len(os.listdir(image_folder))):
+    if img_filename.endswith((".jpg", ".png")):
+        img_id = img_filename.split('.')[0]
         lesion_id, age, sex, dx, dx_type, localization = metadata_df.loc[img_id, ["lesion_id", "age", "sex", "dx", "dx_type", "localization"]]
-        data.append((img_id, lesion_id, age, sex, dx, dx_type, localization, img_path))
+        data.append((img_id, lesion_id, age, sex, dx, dx_type, localization, img_filename))
 
 cursor.executemany("""
-    INSERT INTO images (img_id, lesion_id, age, sex, dx, dx_type, localization, img_path)
+    INSERT INTO images (img_id, lesion_id, age, sex, dx, dx_type, localization, img_filename)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 """, data)
 conn.commit()
